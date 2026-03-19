@@ -1,137 +1,117 @@
+import flet as ft
 import threading
 import sys
 import os
 import importlib.util
-from kivy.app import App
-from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.button import Button
-from kivy.uix.textinput import TextInput
-from kivy.uix.label import Label
-from kivy.clock import Clock
+import time
 
-# 重定向标准输出到 UI 文本框
-class StreamToLogger(object):
-    def __init__(self, app, original_stream):
-        self.app = app
-        self.original_stream = original_stream
-        self.buffer = ''
+# 重定向标准输出到 Flet UI
+class OutputRedirector:
+    def __init__(self, log_view):
+        self.log_view = log_view
+        self.buffer = ""
 
-    def write(self, buf):
-        self.original_stream.write(buf)
-        self.buffer += buf
-        if '\n' in self.buffer:
-            Clock.schedule_once(self.flush)
+    def write(self, text):
+        self.buffer += text
+        if "\n" in self.buffer:
+            lines = self.buffer.split("\n")
+            for line in lines[:-1]:
+                if line.strip():
+                    self.log_view.controls.append(ft.Text(line, size=12, font_family="monospace"))
+            self.buffer = lines[-1]
+            self.log_view.update()
+            self.log_view.scroll_to(offset=-1, duration=100)
 
-    def flush(self, dt=None):
-        if self.buffer:
-            if self.app and hasattr(self.app, 'log_output'):
-                self.app.log_output.text += self.buffer
-            self.buffer = ''
-            
-    def flush_immediate(self):
+    def flush(self):
         pass
 
-class GongChengApp(App):
-    def build(self):
-        self.title = "GongCheng Auto (Remote OCR)"
-        layout = BoxLayout(orientation='vertical', padding=10, spacing=10)
-        
-        # Header
-        header = Label(text="GongCheng Automation", size_hint=(1, 0.05), font_size='20sp')
-        layout.add_widget(header)
-        
-        # Configuration Settings
-        config_layout = BoxLayout(orientation='horizontal', size_hint=(1, 0.1), spacing=5)
-        
-        config_layout.add_widget(Label(text="OCR Server URL:", size_hint=(0.3, 1)))
-        self.server_input = TextInput(text="http://192.168.1.100:5000/ocr", size_hint=(0.7, 1), multiline=False)
-        config_layout.add_widget(self.server_input)
-        layout.add_widget(config_layout)
+def main(page: ft.Page):
+    page.title = "GongCheng Auto (Flet Remote)"
+    page.theme_mode = ft.ThemeMode.DARK
+    page.padding = 20
 
-        device_layout = BoxLayout(orientation='horizontal', size_hint=(1, 0.1), spacing=5)
-        device_layout.add_widget(Label(text="Airtest Device:", size_hint=(0.3, 1)))
-        # 默认使用无线调试端口或 Android 插件
-        self.device_input = TextInput(text="android://127.0.0.1:5555/", size_hint=(0.7, 1), multiline=False)
-        device_layout.add_widget(self.device_input)
-        layout.add_widget(device_layout)
-        
-        # Log Output
-        self.log_output = TextInput(readonly=True, size_hint=(1, 0.55), multiline=True, font_size='12sp')
-        layout.add_widget(self.log_output)
-        
-        # Controls
-        btn_layout = BoxLayout(orientation='horizontal', size_hint=(1, 0.2), spacing=10)
-        
-        self.start_btn = Button(text="Start Script", background_color=(0, 1, 0, 1))
-        self.start_btn.bind(on_press=self.start_script)
-        btn_layout.add_widget(self.start_btn)
-        
-        self.stop_btn = Button(text="Stop (Exit App)", background_color=(1, 0, 0, 1))
-        self.stop_btn.bind(on_press=self.stop_script)
-        btn_layout.add_widget(self.stop_btn)
-        
-        layout.add_widget(btn_layout)
-        
-        # Setup logging
-        sys.stdout = StreamToLogger(self, sys.__stdout__)
-        sys.stderr = StreamToLogger(self, sys.__stderr__)
-        
-        return layout
+    # 状态变量
+    running = False
 
-    def start_script(self, instance):
-        self.start_btn.disabled = True
-        
-        server_url = self.server_input.text.strip()
-        device_uri = self.device_input.text.strip()
-        
-        # 设置环境变量供 ocr_manager.py 和 gongcheng.py 读取
-        os.environ["OCR_SERVER_URL"] = server_url
-        os.environ["AIRTEST_DEVICE_URI"] = device_uri
-        
-        self.log_output.text += f"Using OCR Server: {server_url}\n"
-        self.log_output.text += f"Using Device: {device_uri}\n"
-        self.log_output.text += "Initializing script in background thread...\n"
-        
-        # Run in thread
-        threading.Thread(target=self.run_gc_logic, daemon=True).start()
+    # UI 控件
+    log_view = ft.Column(scroll=ft.ScrollMode.ALWAYS, expand=True)
+    server_url = ft.TextField(label="OCR Server URL", value="http://192.168.1.100:5000/ocr", expand=True)
+    device_uri = ft.TextField(label="Airtest Device URI", value="android://127.0.0.1:5555/", expand=True)
 
-    def stop_script(self, instance):
-        sys.exit(0)
+    start_btn = ft.ElevatedButton(
+        "Start Script",
+        icon=ft.icons.PLAY_ARROW,
+        bgcolor=ft.colors.GREEN_700,
+        color=ft.colors.WHITE,
+        on_click=lambda _: start_logic()
+    )
 
-    def run_gc_logic(self):
+    stop_btn = ft.ElevatedButton(
+        "Exit App",
+        icon=ft.icons.STOP,
+        bgcolor=ft.colors.RED_700,
+        color=ft.colors.WHITE,
+        on_click=lambda _: sys.exit(0)
+    )
+
+    # 日志重定向
+    sys.stdout = OutputRedirector(log_view)
+    sys.stderr = sys.stdout
+
+    def run_gc_thread():
+        nonlocal running
         try:
-            # 修改 Airtest 设备连接，使用界面上输入的 URI
+            # 设置环境变量
+            os.environ["OCR_SERVER_URL"] = server_url.value
+            os.environ["AIRTEST_DEVICE_URI"] = device_uri.value
+
+            print(f"Connecting to: {device_uri.value}")
             from airtest.core.api import auto_setup
-            device_uri = os.environ.get("AIRTEST_DEVICE_URI", "android:///")
-            auto_setup(__file__, logdir=False, devices=[device_uri])
+            auto_setup(__file__, logdir=False, devices=[device_uri.value])
 
-            # 加载 gongcheng.py
+            # 动态加载核心脚本
             script_path = os.path.join(os.path.dirname(__file__), "gongcheng.py")
-            if not os.path.exists(script_path):
-                 print(f"Error: {script_path} not found!")
-                 return
-
             spec = importlib.util.spec_from_file_location("gongcheng_script", script_path)
             gc_module = importlib.util.module_from_spec(spec)
             sys.modules["gongcheng_script"] = gc_module
             spec.loader.exec_module(gc_module)
-            
-            print("Script loaded. Starting main loop...")
-            if hasattr(gc_module, 'main'):
-                gc_module.main()
-            elif hasattr(gc_module, 'attack_loop'):
-                # 兼容旧代码直接调用
+
+            print("Starting attack_loop...")
+            if hasattr(gc_module, 'attack_loop'):
                 gc_module.attack_loop(gc_module.MY_KINGDOM)
             else:
-                print("Warning: No main() or attack_loop() found in gongcheng.py.")
-                
-        except Exception as e:
-            print(f"Script crashed: {e}")
-            import traceback
-            traceback.print_exc()
-        finally:
-            self.start_btn.disabled = False
-            print("Script execution ended.")
+                print("Error: attack_loop not found in gongcheng.py")
 
-if __name__ == '__main__':
-    GongChengApp().run()
+        except Exception as e:
+            print(f"Crash: {str(e)}")
+        finally:
+            running = False
+            start_btn.disabled = False
+            page.update()
+
+    def start_logic():
+        nonlocal running
+        if not running:
+            running = True
+            start_btn.disabled = True
+            page.update()
+            threading.Thread(target=run_gc_thread, daemon=True).start()
+
+    # 页面布局
+    page.add(
+        ft.Text("GongCheng Automation", size=24, weight=ft.FontWeight.BOLD),
+        ft.Row([server_url]),
+        ft.Row([device_uri]),
+        ft.Container(
+            content=log_view,
+            border=ft.border.all(1, ft.colors.OUTLINE),
+            border_radius=10,
+            padding=10,
+            expand=True,
+            bgcolor=ft.colors.BLACK12
+        ),
+        ft.Row([start_btn, stop_btn], alignment=ft.MainAxisAlignment.CENTER)
+    )
+
+if __name__ == "__main__":
+    ft.app(target=main)
